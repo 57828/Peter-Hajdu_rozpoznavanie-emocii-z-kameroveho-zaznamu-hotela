@@ -1,0 +1,199 @@
+### ROZPOZNÁVANIE TVÁRE A EMÓCIÍ POMOCOU AWS ###
+
+# Načítanie knižníc
+library(paws)        # konfigurácia AWS
+library(magick)      # práca s obrázkami
+library(tidyverse)   # manipulácia s dátami
+
+# AWS prihlasovacie údaje
+aws_access_key_id = "################"
+aws_secret_access_key = "################"
+
+# Inicializácia služby Rekognition
+svc <- rekognition()
+
+### VYTVORENIE KOLEKCIE TVÁRÍ NA AWS ###
+
+# Kolekcia slúži ako databáza známych tvárí
+svc$create_collection(CollectionId = "photos-r")
+# svc$delete_collection(CollectionId = "photos-r")  # zmazanie kolekcie
+
+# Cesta k priečinku s fotografiami
+# Fotky sú uložené v podpriečinkoch podľa mena osoby
+path = "~/Desktop/face_detection/photos"
+
+# Získanie zoznamu súborov
+filenames <- list.files(path, recursive = TRUE)
+
+# Nahranie a indexovanie tvárí do kolekcie
+for(f in filenames) {
+  imgFile = paste(path, f, sep = "/")
+  
+  # Meno osoby je názov priečinka
+  imgName = unlist(strsplit(f, split = "/"))[[1]]
+  
+  # Pridanie tváre do kolekcie
+  svc$index_faces(
+    CollectionId = "photos-r",
+    Image = list(Bytes = imgFile),
+    ExternalImageId = imgName,
+    DetectionAttributes = list()
+  )
+}
+
+# Zoznam uložených tvárí
+svc$list_faces(CollectionId = "photos-r")
+
+### ANALÝZA NOVEJ FOTOGRAFIE ###
+
+# Načítanie skupinovej fotografie
+group_photo = "~/Desktop/face_detection/img1.JPG"
+group_file_name = unlist(strsplit(group_photo, split = "/"))[[4]]
+
+# Načítanie obrázka
+img = image_read(group_photo)
+
+# Informácie o obrázku (rozmery)
+inf = image_info(img)
+
+# Detekcia tvárí a atribútov
+o = svc$detect_faces(Image = list(Bytes = group_photo), Attributes = "ALL")
+
+# Zoznam všetkých tvárí
+all_faces = o$FaceDetails
+
+### SPRACOVANIE KAŽDEJ TVÁRE ###
+
+new.img = img
+people_df <- NULL
+
+for(face in all_faces) {
+  
+  ### EMÓCIE ###
+  emo_label = ""
+  for(emo in face$Emotions) {
+    emo_label = paste(
+      emo_label,
+      emo$Type, " = ",
+      round(emo$Confidence, 2),
+      "\n",
+      sep = ""
+    )
+  }
+  
+  ### ODHAD VEKU ###
+  age_label = ""
+  for(age in list(face$AgeRange)) {
+    age_label = paste(
+      age_label,
+      "ODHAD VEKU: ",
+      (age$Low + age$High) / 2,
+      "\n",
+      sep = ""
+    )
+  }
+  
+  # Spojenie textov
+  final_label <- paste(emo_label, age_label, collapse = "")
+  
+  ### POZÍCIA TVÁRE ###
+  box = face$BoundingBox
+  image_width = inf$width
+  image_height = inf$height
+  
+  x1 = box$Left * image_width
+  y1 = box$Top * image_height
+  x2 = x1 + box$Width * image_width
+  y2 = y1 + box$Height * image_height
+  
+  ### OREZANIE TVÁRE ###
+  img.crop = image_crop(
+    img,
+    paste(
+      box$Width * image_width, "x",
+      box$Height * image_height, "+",
+      x1, "+", y1,
+      sep = ""
+    )
+  )
+  
+  img.crop = image_write(img.crop, path = NULL, format = "png")
+  
+  ### IDENTIFIKÁCIA OSOBY ###
+  o = svc$search_faces_by_image(
+    CollectionId = "photos-r",
+    Image = list(Bytes = img.crop),
+    FaceMatchThreshold = 70
+  )
+  
+  # Príprava na kreslenie do obrázka
+  new.img = image_draw(new.img)
+  
+  if(length(o$FaceMatches) > 0) {
+    faceName = o$FaceMatches[[1]]$Face$ExternalImageId
+    faceConfidence = round(o$FaceMatches[[1]]$Face$Confidence, 3)
+    
+    print(paste("Detekovaná osoba: ", faceName))
+    
+    # Zobrazenie mena nad tvárou
+    text(
+      x = x1 + (box$Width * image_width) / 2,
+      y = y1 - 20,
+      faceName,
+      adj = 0.5,
+      cex = 3,
+      col = "green"
+    )
+  }
+  
+  # Obdĺžnik okolo tváre
+  rect(x1, y1, x2, y2, border = "red", lty = "dashed", lwd = 5)
+  
+  # Popis emócií
+  text(
+    x = x1 + (box$Width * image_width) / 2,
+    y = y1 + 50,
+    final_label,
+    pos = 1,
+    cex = 1.5,
+    col = "red"
+  )
+  
+  ### ULOŽENIE DÁT ###
+  
+  individual_emotion_df <- do.call(rbind.data.frame, face$Emotions)
+  
+  individual_emotion_df <- individual_emotion_df %>%
+    spread(Type, Confidence) %>%
+    add_column(faceName)
+  
+  individual_emotion_df$image <- strsplit(group_file_name, ".JPG")
+  
+  individual_emotion_df <- individual_emotion_df %>%
+    select(faceName, image, everything())
+  
+  individual_age_df <- data.frame(face$AgeRange)
+  colnames(individual_age_df) <- c("age_low", "age_high")
+  
+  individual_df <- cbind(individual_emotion_df, individual_age_df)
+  
+  people_df <- rbind(individual_df, people_df)
+}
+
+dev.off()
+
+### FINÁLNE ÚPRAVY ###
+people_df$age_est <- (people_df$age_low + people_df$age_high) / 2
+names(people_df) <- tolower(names(people_df))
+
+# Náhľad dát
+head(people_df)
+
+### ULOŽENIE VÝSTUPU ###
+image_write(
+  new.img,
+  path = paste0(
+    "~/Desktop/face_detection/annotated/annotated_",
+    group_file_name
+  )
+)
